@@ -3,15 +3,58 @@ members = ["rust"]
 resolver = "2"
 
 [workspace.package]
-version = "1.0.0"
+version = "2.7.1"
 edition = "2021"
+rust-version = "1.85"
 license = "MIT"
 authors = ["Ferris Browser"]
+repository = "https://github.com/4tea7/rust-browser"
+
+# Shared lint policy: `cargo clippy` locally and in CI enforces the same rules
+# (see .github/workflows/android.yml).
+[workspace.lints.rust]
+rust_2018_idioms = { level = "deny", priority = -1 }
+# NOTE: `unsafe_code` is deliberately not used: Rust 1.82+ reports the
+# `#[no_mangle]` attribute (required for every JNI export) under that lint, so
+# it would flag the whole FFI surface. `tools/check-jni.py` asserts instead that
+# the crate contains no `unsafe` blocks at all.
+unused_must_use = "deny"
+# JNI signatures are written without explicit lifetimes on purpose (jni 0.21
+# types are `JString<'local>` etc. and annotating every parameter is noise).
+elided_lifetimes_in_paths = "allow"
+missing_debug_implementations = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Style-only pedantic lints that fight the existing, documented design:
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+# Correctness-adjacent ones stay on:
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
 
 # Release profile for the Android cdylib: small .so, no debug symbols.
+#
+# `panic = "abort"` used to be set here. That turned any panic inside a JNI call
+# into an immediate process abort (the browser disappears with no Java stack
+# trace) and made the `catch_unwind` guards in lib.rs impossible. Unwinding
+# tables cost a few KB in a ~200 KB .so and buy a diagnosable failure instead.
 [profile.release]
 opt-level = "z"
 lto = true
 codegen-units = 1
-panic = "abort"
 strip = true
+overflow-checks = true
+
+[profile.bench]
+inherits = "release"
+debug = true

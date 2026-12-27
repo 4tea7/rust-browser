@@ -1,4 +1,4 @@
-//! EasyList / EasyPrivacy (Adblock Plus syntax) → `declarativeNetRequest` rules.
+//! `EasyList` / `EasyPrivacy` (Adblock Plus syntax) → `declarativeNetRequest` rules.
 //!
 //! The filter lists are plain text. Rather than inventing a second matching
 //! engine, this module *translates* ABP filters into the same rule shape the
@@ -19,7 +19,7 @@
 //!
 //! Options understood: `script`, `image`, `stylesheet`, `object`, `xmlhttprequest`,
 //! `subdocument`, `document`, `font`, `media`, `websocket`, `ping`, `other`,
-//! `third-party` / `~third-party` (approximated away — WebView gives us no
+//! `third-party` / `~third-party` (approximated away — `WebView` gives us no
 //! initiator trust signal per request), `domain=a.com|~b.com`, `important`
 //! (priority bump), `popup` (block), `elemhide`/`generichide` (ignored),
 //! `redirect…`, `csp…`, `removeparam…` (treated as block).
@@ -54,11 +54,14 @@ fn split_options(line: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn host_part(pattern: &str) -> Option<String> {
+/// Characters that terminate the host part of a `||` filter.
+const HOST_TERMINATORS: [char; 7] = ['^', '/', '*', '|', '?', '&', '='];
+
+/// Host part of a `||domain` filter, lowercased. `None` for non-anchored filters.
+#[must_use]
+pub fn host_part(pattern: &str) -> Option<String> {
     let rest = pattern.strip_prefix("||")?;
-    let end = rest
-        .find(|c| matches!(c, '^' | '/' | '*' | '|' | '?' | '&' | '='))
-        .unwrap_or(rest.len());
+    let end = rest.find(HOST_TERMINATORS).unwrap_or(rest.len());
     let host = &rest[..end];
     if host.is_empty() {
         None
@@ -79,7 +82,7 @@ pub fn filter_to_rule(line: &str, id: i64) -> Option<Value> {
         return None;
     }
     // cosmetic / scriptlet lines are handled by `cosmetic_css`
-    if raw.contains("##") || raw.contains("#@#") || raw.contains("#?#") || raw.contains("#$#") {
+    if is_cosmetic_rule(raw) {
         return None;
     }
 
@@ -148,7 +151,10 @@ pub fn filter_to_rule(line: &str, id: i64) -> Option<Value> {
                 continue;
             }
             // unknown option: skip the filter rather than over-block
-            if opt.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            if opt
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
                 return None;
             }
         }
@@ -180,6 +186,7 @@ pub fn filter_to_rule(line: &str, id: i64) -> Option<Value> {
 pub fn parse_list(text: &str) -> String {
     let mut rules: Vec<Value> = Vec::new();
     let mut cosmetic = 0usize;
+    let mut cosmetic_scoped = 0usize;
     let mut skipped = 0usize;
     let mut id = 1i64;
 
@@ -188,9 +195,15 @@ pub fn parse_list(text: &str) -> String {
         if trimmed.is_empty() || trimmed.starts_with('!') || trimmed.starts_with('[') {
             continue;
         }
-        if trimmed.contains("##") || trimmed.contains("#@#") || trimmed.contains("#?#") {
+        if is_cosmetic_rule(trimmed) {
             if !is_cosmetic_exception(trimmed) {
                 cosmetic += 1;
+            }
+            if is_scoped_cosmetic(trimmed) {
+                // Per-page element hiding needs the page host at match time
+                // (see docs/ROADMAP.md); count it so the UI can be honest
+                // instead of pretending the rule was applied.
+                cosmetic_scoped += 1;
             }
             continue;
         }
@@ -211,9 +224,26 @@ pub fn parse_list(text: &str) -> String {
         "rules": rules,
         "network": id - 1,
         "cosmetic": cosmetic,
+        "cosmetic_scoped": cosmetic_scoped,
         "skipped": skipped,
     })
     .to_string()
+}
+
+/// True for any element-hiding / scriptlet line (all the `#`-shaped syntaxes).
+#[must_use]
+fn is_cosmetic_rule(line: &str) -> bool {
+    line.contains("##")
+        || line.contains("#@#")
+        || line.contains("#?#")
+        || line.contains("#$#")
+        || line.contains("#%#")
+}
+
+/// True when a cosmetic rule is scoped to specific domains (`example.com##.x`).
+#[must_use]
+fn is_scoped_cosmetic(line: &str) -> bool {
+    !(line.starts_with("##") || line.starts_with("#@#"))
 }
 
 fn is_cosmetic_exception(line: &str) -> bool {
@@ -222,11 +252,15 @@ fn is_cosmetic_exception(line: &str) -> bool {
 
 /// Collect the element-hiding selectors into one stylesheet.
 ///
-/// Generic selectors (`##.ad`) apply everywhere; domain-scoped ones
-/// (`example.com##.promo`) are emitted as `body[data-rrf-host~="example.com"]`
-/// prefixed rules is *not* possible in a static sheet, so they are folded into a
-/// single unscoped rule only when the domain is a suffix anchor we can express —
-/// in practice we keep generic rules and drop scoped ones (documented limit).
+/// Only *generic* selectors (`##.ad`) are emitted: a static stylesheet cannot
+/// express "only on example.com", and applying a scoped selector globally would
+/// hide legitimate page content. Domain-scoped rules (`example.com##.promo`) are
+/// therefore skipped and counted by [`parse_list`] (`cosmetic_scoped`).
+///
+/// Scriptlet / snippet lines (`##+js(...)`, `#%#//scriptlet(...)`) are not CSS
+/// and must never reach the stylesheet — v2.7.0 emitted them as selectors,
+/// producing invalid rules such as `+js(abort-on-property-read, foo){…}`.
+#[must_use]
 pub fn cosmetic_css(text: &str) -> String {
     let mut selectors: Vec<String> = Vec::new();
     let mut exceptions: Vec<String> = Vec::new();
@@ -236,12 +270,15 @@ pub fn cosmetic_css(text: &str) -> String {
         if line.is_empty() || line.starts_with('!') {
             continue;
         }
-        if !line.contains("##") && !line.contains("#@#") {
+        if !is_cosmetic_rule(line) {
             continue;
         }
-        let has_domain = !line.starts_with("##") && !line.starts_with("#@#");
-        if has_domain {
+        if is_scoped_cosmetic(line) {
             // domain-scoped rules need per-page evaluation; skipped deliberately
+            continue;
+        }
+        if line.contains("+js(") || line.contains("#%#") || line.contains("#$#") {
+            // scriptlet / snippet / style-injection: not a CSS selector
             continue;
         }
         if let Some(sel) = line.strip_prefix("##") {
@@ -277,19 +314,28 @@ fn is_safe_selector(sel: &str) -> bool {
             c.is_ascii_alphanumeric()
                 || matches!(
                     c,
-                    '.' | '#' | '[' | ']' | '=' | '"' | '\'' | '-' | '_' | ':' | ' ' | ',' | '>'
-                        | '+' | '~' | '*' | '(' | ')' | '^' | '$' | '|'
+                    '.' | '#'
+                        | '['
+                        | ']'
+                        | '='
+                        | '"'
+                        | '\''
+                        | '-'
+                        | '_'
+                        | ':'
+                        | ' '
+                        | ','
+                        | '>'
+                        | '+'
+                        | '~'
+                        | '*'
+                        | '('
+                        | ')'
+                        | '^'
+                        | '$'
+                        | '|'
                 )
         })
-}
-
-/// Convenience for the JNI layer: rules JSON array only.
-pub fn parse_rules_json(text: &str) -> String {
-    let parsed: Value = serde_json::from_str(&parse_list(text)).unwrap_or(Value::Null);
-    match parsed.get("rules") {
-        Some(r) => r.to_string(),
-        None => "[]".to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -327,7 +373,10 @@ mod tests {
     #[test]
     fn subdocument_and_document_use_frame_types() {
         let r = rule("||ads.example^$subdocument,document").unwrap();
-        assert_eq!(r["condition"]["resourceTypes"], json!(["sub_frame", "main_frame"]));
+        assert_eq!(
+            r["condition"]["resourceTypes"],
+            json!(["sub_frame", "main_frame"])
+        );
     }
 
     #[test]
@@ -341,7 +390,10 @@ mod tests {
     fn domain_option_splits_includes_and_excludes() {
         let r = rule("||tracker.example^$domain=news.example|~keep.example").unwrap();
         assert_eq!(r["condition"]["initiatorDomains"], json!(["news.example"]));
-        assert_eq!(r["condition"]["excludedInitiatorDomains"], json!(["keep.example"]));
+        assert_eq!(
+            r["condition"]["excludedInitiatorDomains"],
+            json!(["keep.example"])
+        );
     }
 
     #[test]
@@ -391,7 +443,10 @@ example.com##.scoped
         assert!(css.contains(".banner-ad"));
         assert!(css.contains(".sponsored"));
         assert!(!css.contains(".scoped"));
-        assert!(!css.contains(".keepme"), "exception must remove the selector: {css}");
+        assert!(
+            !css.contains(".keepme"),
+            "exception must remove the selector: {css}"
+        );
         assert!(css.ends_with("{display:none!important}"));
     }
 
@@ -405,7 +460,50 @@ example.com##.scoped
     #[test]
     fn host_part_extraction() {
         assert_eq!(host_part("||ads.example^").as_deref(), Some("ads.example"));
-        assert_eq!(host_part("||ads.example^$script").as_deref(), Some("ads.example"));
+        assert_eq!(
+            host_part("||Ads.Example^$script").as_deref(),
+            Some("ads.example")
+        );
+        assert_eq!(
+            host_part("||ads.example/path").as_deref(),
+            Some("ads.example")
+        );
         assert_eq!(host_part("/banner^").as_deref(), None);
+        assert_eq!(host_part("||^").as_deref(), None);
+    }
+
+    #[test]
+    fn scriptlet_lines_never_become_css() {
+        let text = "\
+##+js(abort-on-property-read, foo)
+##+js(set-constant, x, true)
+#%#//scriptlet('abort-on-property-write', 'y')
+##.legit-ad
+";
+        let css = cosmetic_css(text);
+        assert!(!css.contains("+js("), "scriptlets leaked into CSS: {css}");
+        assert!(
+            !css.contains("scriptlet"),
+            "scriptlets leaked into CSS: {css}"
+        );
+        assert!(css.contains(".legit-ad"));
+    }
+
+    #[test]
+    fn parse_list_counts_scoped_cosmetic_rules() {
+        let text = "\
+example.com##.scoped
+##.generic
+";
+        let parsed: Value = serde_json::from_str(&parse_list(text)).unwrap();
+        assert_eq!(parsed["cosmetic"], 2);
+        assert_eq!(parsed["cosmetic_scoped"], 1);
+    }
+
+    #[test]
+    fn adguard_and_extended_syntax_is_not_a_network_rule() {
+        assert!(filter_to_rule("example.com#?#.ad:has(> .x)", 1).is_none());
+        assert!(filter_to_rule("example.com#$#body { overflow: auto }", 1).is_none());
+        assert!(filter_to_rule("example.com#%#window.x=1", 1).is_none());
     }
 }

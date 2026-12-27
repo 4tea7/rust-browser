@@ -2,8 +2,18 @@
 //! A compact suffix-list classifier (EasyList-style `||domain^` rules distilled
 //! to host suffixes) evaluated in Rust at native speed. The Android layer calls
 //! `should_block_request()` from `WebViewClient.shouldInterceptRequest`.
+//!
+//! Two independent rule tables:
+//! * [`BLOCKED_HOST_SUFFIXES`] — matched against the request **host**, label
+//!   aligned (`a.b.doubleclick.net` and `doubleclick.net` match, while
+//!   `notdoubleclick.net` does not). Entries must be bare host names; a test
+//!   enforces that, because a path or a typo in this table silently disables the
+//!   rule (v2.7.0 shipped three such dead entries).
+//! * [`BLOCKED_PATH_FRAGMENTS`] — matched against the full lowercased URL, for
+//!   endpoints that live on otherwise legitimate hosts.
 
 /// Host suffixes that are always blocked (ads, trackers, fingerprinting, social widgets).
+#[rustfmt::skip]
 pub const BLOCKED_HOST_SUFFIXES: &[&str] = &[
     // Google ads / analytics / tag manager
     "doubleclick.net", "googlesyndication.com", "google-analytics.com",
@@ -26,23 +36,25 @@ pub const BLOCKED_HOST_SUFFIXES: &[&str] = &[
     "quantserve.com", "scorecardresearch.com", "newrelic.com",
     "datadoghq.com", "sentry.io", "bugsnag.com",
     // Social widgets / trackers
-    "platform.twitter.com", "t.co", "pinterest.com/pin/create",
-    "snap.licdn.com", "linkedin.com/trk", "redditmedia.com",
+    "platform.twitter.com", "snap.licdn.com", "redditmedia.com",
     // Cookie / consent walls
     "cookiebot.com", "cookielaw.org", "trustarc.com", "onetrust.com",
     "cookieyes.com",
     // Known fingerprinting
     "fingerprintjs.com", "fingerprint.com", "threatmetrix.com",
-    "deviceprint.net", "clearcode detect",
+    "deviceprint.net",
     // Crypto miners (legacy but still seen)
     "coinhive.com", "cryptoloot.pro", "minero.cc", "coinimp.com",
 ];
 
-/// URL path fragments that indicate a tracking/ad endpoint even on a first-party host.
+/// URL path fragments that indicate a tracking/ad endpoint even on a first-party
+/// host. Matched case-insensitively against the whole URL.
+#[rustfmt::skip]
 pub const BLOCKED_PATH_FRAGMENTS: &[&str] = &[
     "/__utm.gif", "/_utm.gif", "/track?", "/tracking?", "/pixel?",
-    "/beacon?", "/collect?", "/ads?", "/ad?", "/banner?", "/popunder",
+    "/beacon?", "/collect?", "/ads?", "/banner?", "/popunder",
     "/popunder.js", "/adsbygoogle", "/pagead/js/adsbygoogle",
+    "/pin/create", "/trk/", "/trk?",
 ];
 
 fn host_of(url: &str) -> String {
@@ -53,10 +65,29 @@ fn host_of(url: &str) -> String {
     let host_port = host_port.split('?').next().unwrap_or(host_port);
     let host = host_port.rsplit('@').next().unwrap_or(host_port);
     let host = host.split(':').next().unwrap_or(host);
-    host.trim_matches(['[', ']']).to_ascii_lowercase()
+    host.trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// Label-aligned suffix test with no allocation: `host == suffix` or
+/// `host ends with ".suffix"`.
+fn suffix_matches(host: &str, suffix: &str) -> bool {
+    if host.len() == suffix.len() {
+        return host == suffix;
+    }
+    // Byte-wise on purpose: no slicing, so non-ASCII hosts cannot panic here.
+    match host.len().checked_sub(suffix.len() + 1) {
+        Some(cut) => {
+            let bytes = host.as_bytes();
+            bytes[cut] == b'.' && &bytes[cut + 1..] == suffix.as_bytes()
+        }
+        None => false,
+    }
 }
 
 /// Returns true if a subresource request should be blocked.
+#[must_use]
 pub fn should_block_request(url: &str) -> bool {
     if url.is_empty() {
         return false;
@@ -73,12 +104,9 @@ pub fn should_block_request(url: &str) -> bool {
     if host.is_empty() {
         return false;
     }
-    for suffix in BLOCKED_HOST_SUFFIXES {
-        if host == *suffix || host.ends_with(&format!(".{suffix}")) {
-            return true;
-        }
-    }
-    false
+    BLOCKED_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| suffix_matches(&host, suffix))
 }
 
 /// Cosmetic hiding: CSS selectors for common ad slots (injected by Kotlin when enabled).
@@ -97,8 +125,12 @@ mod tests {
 
     #[test]
     fn blocks_known_trackers() {
-        assert!(should_block_request("https://www.googletagmanager.com/gtag/js?id=G-123"));
-        assert!(should_block_request("https://connect.facebook.net/en_US/sdk.js"));
+        assert!(should_block_request(
+            "https://www.googletagmanager.com/gtag/js?id=G-123"
+        ));
+        assert!(should_block_request(
+            "https://connect.facebook.net/en_US/sdk.js"
+        ));
         assert!(should_block_request("https://sub.doubleclick.net/activity"));
         assert!(should_block_request("https://example.com/__utm.gif?v=1"));
     }
@@ -108,6 +140,7 @@ mod tests {
         assert!(!should_block_request("https://example.com/style.css"));
         assert!(!should_block_request("https://cdn.example.com/app.js"));
         assert!(!should_block_request(""));
+        assert!(!should_block_request("https://example.com/"));
     }
 
     #[test]
@@ -115,5 +148,52 @@ mod tests {
         // notdoubleclick.net must NOT match doubleclick.net suffix rule
         assert!(!should_block_request("https://notdoubleclick.net/x.js"));
         assert!(should_block_request("https://a.b.doubleclick.net/x.js"));
+    }
+
+    #[test]
+    fn every_host_suffix_is_a_bare_host() {
+        // v2.7.0 shipped path-shaped and malformed entries that could never
+        // match a host: they looked like protection but blocked nothing.
+        for s in BLOCKED_HOST_SUFFIXES {
+            assert!(!s.is_empty(), "empty suffix");
+            assert!(!s.contains('/'), "suffix {s:?} contains a path");
+            assert!(!s.contains(' '), "suffix {s:?} contains a space");
+            assert!(!s.contains('*'), "suffix {s:?} contains a wildcard");
+            assert!(
+                !s.starts_with('.'),
+                "suffix {s:?} must not start with a dot"
+            );
+            assert_eq!(*s, s.to_ascii_lowercase(), "suffix {s:?} is not lowercase");
+        }
+    }
+
+    #[test]
+    fn path_shaped_trackers_still_block() {
+        // These moved from the host table to the path table; keep the coverage.
+        assert!(should_block_request(
+            "https://www.pinterest.com/pin/create/button/?url=x"
+        ));
+        assert!(should_block_request(
+            "https://www.linkedin.com/trk/click?ref=x"
+        ));
+    }
+
+    #[test]
+    fn no_scheme_and_odd_urls_do_not_panic() {
+        for u in [
+            "//cdn.example.com/x.js",
+            "example.com/ad",
+            "https://[::1]/x",
+            "😀",
+            "http://",
+        ] {
+            let _ = should_block_request(u);
+        }
+    }
+
+    #[test]
+    fn cosmetic_css_is_present_for_the_jni_fallback() {
+        assert!(COSMETIC_CSS.contains("adsbygoogle"));
+        assert!(COSMETIC_CSS.len() > 100);
     }
 }

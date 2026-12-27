@@ -265,9 +265,18 @@ internal fun MainActivity.attachClients(wv: WebView, tab: BrowserTab) {
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
             if (request.isForMainFrame) {
-                view.loadDataWithBaseURL(null,
-                    "<html><body style='font-family:system-ui;padding:32px'><h2>Couldn't load page</h2><p>${error.description}</p><p>${request.url}</p></body></html>",
-                    "text/html", "utf-8", null)
+                // The error text and the URL are attacker-influenced (a crafted
+                // URL lands verbatim in the error page), so escape before
+                // interpolating them into HTML.
+                val reason = org.json.JSONObject.quote(error.description.toString())
+                val shownUrl = org.json.JSONObject.quote(request.url.toString())
+                val html = "<html><body style='font-family:system-ui;padding:32px'>" +
+                    "<h2>Couldn't load page</h2>" +
+                    "<p id='r'></p><p id='u' style='word-break:break-all;opacity:.7'></p>" +
+                    "<script>document.getElementById('r').textContent=$reason;" +
+                    "document.getElementById('u').textContent=$shownUrl;</script>" +
+                    "</body></html>"
+                view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
             }
         }
     }

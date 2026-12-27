@@ -1,0 +1,7 @@
+# Pinned toolchain: CI (dtolnay/rust-toolchain) and every contributor get the
+# same compiler, so a new stable release cannot turn `-D warnings` red on an
+# unrelated PR. Bump deliberately.
+[toolchain]
+channel = "1.85.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

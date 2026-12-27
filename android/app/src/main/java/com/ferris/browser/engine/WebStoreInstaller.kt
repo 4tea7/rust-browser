@@ -97,7 +97,7 @@ class WebStoreInstaller(
     /** Several equivalent store endpoints; the first one that answers wins. */
     private fun candidateUrls(id: String, prodVersion: String): List<String> {
         val fromRust = try {
-            FerrisNative.nativeCrxUrl(id, prodVersion).takeIf { !it.startsWith("ERROR") }
+            FerrisNative.crxUrlForThisDevice(id, prodVersion).takeIf { !it.startsWith("ERROR") }
         } catch (_: UnsatisfiedLinkError) {
             null
         }

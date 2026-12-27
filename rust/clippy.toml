@@ -1,0 +1,9 @@
+# Unit tests assert with unwrap()/panic! on purpose: a panic *is* the failure
+# signal. Production code is still denied unwrap/expect/panic via Cargo lints.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+
+# `host`/`port`, `pi`/`ti`, `f`/`g`: short names are the clearest thing in
+# bit-twiddling and token-matcher code.
+# (similar_names and many_single_char_names are allowed at the item level.)

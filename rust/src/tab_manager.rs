@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // tab flags mirror the UI toggles
 pub struct Tab {
     pub id: u64,
     pub url: String,
@@ -19,7 +20,11 @@ pub struct Tab {
     pub last_accessed_ms: u64,
 }
 
+/// How many closed tabs stay restorable ("recently closed" in the UI).
+pub const CLOSED_STACK_LIMIT: usize = 25;
+
 impl Tab {
+    #[must_use]
     pub fn new(id: u64, url: String, is_private: bool, now_ms: u64) -> Self {
         let favicon = crate::url_engine::favicon_url(&url);
         Self {
@@ -38,7 +43,7 @@ impl Tab {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TabManager {
     pub tabs: Vec<Tab>,
     pub active_id: Option<u64>,
@@ -46,9 +51,24 @@ pub struct TabManager {
     closed_stack: Vec<Tab>,
 }
 
+impl Default for TabManager {
+    /// Same state as [`TabManager::new`] — deriving `Default` used to leave
+    /// `next_id` at 0, so the first tab got id 0 and could collide with a
+    /// restored tab.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TabManager {
+    #[must_use]
     pub fn new() -> Self {
-        Self { tabs: Vec::new(), active_id: None, next_id: 1, closed_stack: Vec::new() }
+        Self {
+            tabs: Vec::new(),
+            active_id: None,
+            next_id: 1,
+            closed_stack: Vec::new(),
+        }
     }
 
     pub fn create(&mut self, url: String, is_private: bool, now_ms: u64) -> u64 {
@@ -88,20 +108,35 @@ impl TabManager {
         let pos = self.tabs.iter().position(|t| t.id == id)?;
         let tab = self.tabs.remove(pos);
         self.closed_stack.push(tab.clone());
+        // (the clone is kept for the restore stack; the original is returned)
+        if self.closed_stack.len() > CLOSED_STACK_LIMIT {
+            self.closed_stack.remove(0);
+        }
         if self.active_id == Some(id) {
             // Activate neighbour (prefer the tab that slid into this position).
-            self.active_id = self.tabs.get(pos).map(|t| t.id)
+            self.active_id = self
+                .tabs
+                .get(pos)
+                .map(|t| t.id)
                 .or_else(|| self.tabs.last().map(|t| t.id));
         }
         Some(tab)
     }
 
     pub fn duplicate(&mut self, id: u64, now_ms: u64) -> Option<u64> {
-        let src = self.get(id)?.clone();
-        let new_id = self.create(src.url.clone(), src.is_private, now_ms);
+        let (url, is_private, title, is_pinned) = {
+            let src = self.get(id)?;
+            (
+                src.url.clone(),
+                src.is_private,
+                src.title.clone(),
+                src.is_pinned,
+            )
+        };
+        let new_id = self.create(url, is_private, now_ms);
         if let Some(t) = self.get_mut(new_id) {
-            t.title = src.title.clone();
-            t.is_pinned = src.is_pinned;
+            t.title = title;
+            t.is_pinned = is_pinned;
         }
         Some(new_id)
     }
@@ -120,7 +155,7 @@ impl TabManager {
         self.closed_stack.len()
     }
 
-    /// Hibernate tabs idle longer than `idle_ms` (frees WebView memory).
+    /// Hibernate tabs idle longer than `idle_ms` (frees `WebView` memory).
     pub fn hibernate_idle(&mut self, now_ms: u64, idle_ms: u64) {
         for t in &mut self.tabs {
             if Some(t.id) != self.active_id && now_ms.saturating_sub(t.last_accessed_ms) > idle_ms {
@@ -162,13 +197,43 @@ mod tests {
     }
 
     #[test]
+    fn default_matches_new() {
+        let mut m = TabManager::default();
+        let id = m.create("https://a.com".into(), false, 0);
+        assert_eq!(id, 1, "first id must be 1, not 0");
+    }
+
+    #[test]
+    fn closed_stack_is_bounded() {
+        let mut m = TabManager::new();
+        for i in 0..(CLOSED_STACK_LIMIT + 10) {
+            let id = m.create(format!("https://{i}.example/"), false, i as u64);
+            m.close(id);
+        }
+        assert_eq!(m.closed_count(), CLOSED_STACK_LIMIT);
+        // Restoring brings back the most recently closed tab.
+        assert!(m.restore_closed(1_000).is_some());
+        assert_eq!(m.closed_count(), CLOSED_STACK_LIMIT - 1);
+    }
+
+    #[test]
+    fn closing_the_last_tab_clears_the_active_id() {
+        let mut m = TabManager::new();
+        let a = m.create("https://a.com".into(), false, 0);
+        assert!(m.close(a).is_some());
+        assert_eq!(m.active_id, None);
+        assert!(m.restore_closed(1).is_some());
+        assert_eq!(m.count(), 1);
+    }
+
+    #[test]
     fn duplicate_and_hibernate() {
         let mut m = TabManager::new();
         let a = m.create("https://a.com".into(), false, 0);
-        let _b = m.create("https://b.com".into(), false, 0);
+        let b = m.create("https://b.com".into(), false, 0);
         m.activate(a, 0);
         m.hibernate_idle(10_000, 5_000);
-        assert!(m.get(_b).unwrap().is_hibernated);
+        assert!(m.get(b).unwrap().is_hibernated);
         assert!(!m.get(a).unwrap().is_hibernated);
         let d = m.duplicate(a, 10_000).unwrap();
         assert_eq!(m.get(d).unwrap().url, "https://a.com");

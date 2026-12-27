@@ -399,7 +399,7 @@ Zip them with `scripts/package-extensions.sh` and import the zips in the app.
 
 ## 🏗️ Build
 
-**Requirements:** JDK 17, Android SDK (Platform 35, Build-Tools 35), NDK r27+, Rust 1.80+, `cargo-ndk`.
+**Requirements:** JDK 17, Android SDK (Platform 35, Build-Tools 35), NDK r27+, Rust 1.85 (pinned by `rust-toolchain.toml`), `cargo-ndk`.
 
 ```bash
 # 1) Rust core only (host tests — no Android SDK needed)
@@ -419,8 +419,32 @@ cargo test --manifest-path rust/Cargo.toml
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-**CI:** `.github/workflows/android.yml` runs `cargo test` + builds a debug APK artifact
+### Quality gates
+
+The Rust core is held to the same bar as any production library — all of it runs offline,
+no Android SDK required:
+
+```bash
+cargo test --all-targets                       # 108 tests: unit + cross-module + adversarial corpus
+cargo clippy --all-targets -- -D warnings      # policy in [workspace.lints]: no unwrap/expect/panic
+cargo fmt --check                              # .rustfmt.toml, Rust 1.85.1 pinned by rust-toolchain.toml
+python3 tools/check-jni.py                     # JNI symbols ⇄ FerrisNative.kt, argument counts, no `unsafe`
+cargo run --release --example blocker_bench    # blocking-engine throughput (~4 µs/request @ 90k rules)
+```
+
+**CI:** `.github/workflows/android.yml` runs lint + tests + release build + a debug APK
 (`Ferris-Browser-debug-apk`) on every push — no local SDK needed to get an installable APK.
+
+### Documentation
+
+| Doc | What's in it |
+| --- | --- |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | The Rust/Kotlin split, the request path, the blocking-engine design, failure modes |
+| [`docs/AUDIT.md`](docs/AUDIT.md) | Full v2.7.0 weakness audit with file:line evidence, severity and disposition |
+| [`docs/SECURITY.md`](docs/SECURITY.md) | Threat model, what leaves the device, FFI safety, hardening checklist |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | What is deliberately not done yet and why |
+| [`docs/CHANGELOG.md`](docs/CHANGELOG.md) | Release notes (2.7.1 hardening pass) |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Ground rules and the PR checklist |
 
 **Workspace budget:** the Rust core has only 3 dependencies (`jni`, `serde`, `serde_json`) —
 no `url`/`icu` chain — so `cargo test` and the `.so` stay small (fits the 800 MB workspace).
@@ -473,7 +497,8 @@ apex + subdomains, `<all_urls>` = http/https, path globs, `exclude_matches`.
 
 ## 🗺️ Roadmap
 - [ ] Full `background.service_worker` runtime (hidden WebView worker)
-- [ ] `declarativeNetRequest` rule lists (compile EasyList in Rust, like Orbit's adblock-rust)
+- [x] `declarativeNetRequest` rule lists (EasyList compiled in Rust, indexed matching)
+- [ ] Per-page (domain-scoped) element hiding; `allowAllRequests` frame inheritance
 - [ ] Sync (Bookmarks/History via account), tab groups, session restore
 - [ ] Per-site settings (JS/UA/blocker per host), translate, screenshot/share tab
 - [ ] F-Droid metadata + signed release APKs
